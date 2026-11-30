@@ -150,6 +150,7 @@ def convert_tif(
     patch_size: int = PATCH_SIZE,
     overwrite: bool = False,
     quality_filtered_provenance: str | None = None,
+    pad_edges: bool = False,
 ) -> dict:
     tif_path = Path(tif_path).expanduser().resolve()
     country, province, period = parse_source_ids(tif_path)
@@ -190,12 +191,17 @@ def convert_tif(
             "total_input_invalid_band_pixels", "total_gedi_valid_pixels",
         ), 0)
 
-        for row in range(0, src.height - patch_size + 1, patch_size):
-            for col in range(0, src.width - patch_size + 1, patch_size):
+        row_stop = src.height if pad_edges else src.height - patch_size + 1
+        col_stop = src.width if pad_edges else src.width - patch_size + 1
+        for row in range(0, row_stop, patch_size):
+            for col in range(0, col_stop, patch_size):
                 patch_id = f"r{row:06d}_c{col:06d}"
                 window = Window(col, row, patch_size, patch_size)
-                data = src.read(window=window, masked=True, out_dtype="float32")
+                data = src.read(window=window, masked=True, out_dtype="float32", boundless=pad_edges)
                 invalid = np.ma.getmaskarray(data) | ~np.isfinite(data.data)
+                # Do not depend on nodata metadata to mask the padded margin.
+                invalid[:, max(0, src.height - row):, :] = True
+                invalid[:, :, max(0, src.width - col):] = True
                 x, y = data.data[:INPUT_BANDS], data.data[target_index]
                 input_invalid = invalid[:INPUT_BANDS]
                 gedi_invalid = invalid[target_index] | (y == GEDI_NODATA) | (y < 0)
@@ -227,7 +233,9 @@ def convert_tif(
             "source_tif": str(tif_path),
             "source_shape": {"bands": src.count, "height": src.height, "width": src.width},
             "patch_size": patch_size,
-            "omitted_edge_pixels": {"rows": src.height % patch_size, "columns": src.width % patch_size},
+            "edge_policy": "pad_and_mask" if pad_edges else "omit_partial_patches",
+            "omitted_edge_pixels": {"rows": 0 if pad_edges else src.height % patch_size,
+                                    "columns": 0 if pad_edges else src.width % patch_size},
             "crs": common["crs"]["value"],
             "resolution": {"x": src.res[0], "y": src.res[1]},
             "source_nodata_by_band": nodata, "band_names": list(src.descriptions),
@@ -247,6 +255,7 @@ def main() -> None:
     parser.add_argument("--output-root", type=Path, default=DATA_ROOT / "processed")
     parser.add_argument("--patch-size", type=int, default=PATCH_SIZE)
     parser.add_argument("--overwrite", action="store_true", help="Replace generated files in the matching country/province/window.")
+    parser.add_argument("--pad-edges", action="store_true", help="Retain partial edge patches; mask all padding.")
     parser.add_argument(
         "--quality-filtered-provenance",
         help="Optional provenance confirming GEDI L4A quality filtering before temporal aggregation.",
@@ -259,6 +268,7 @@ def main() -> None:
         convert_tif(
             tif_path, args.output_root, args.patch_size, args.overwrite,
             args.quality_filtered_provenance,
+            args.pad_edges,
         )
 
 

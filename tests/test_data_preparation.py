@@ -1,7 +1,6 @@
-"""Conversion regression checks for province-scoped Hugging Face downloads."""
+"""Regression checks for raster conversion, edge padding, and exact GEDI shot IDs."""
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -13,11 +12,7 @@ import rasterio
 from rasterio.transform import from_origin
 
 
-spec = importlib.util.spec_from_file_location(
-    "tif_to_npy", Path(__file__).resolve().parents[1] / "dataset" / "tif_to_npy.py"
-)
-converter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(converter)
+from dataset import tif_to_npy as converter
 BANDS = ["S2_" + band for band in
          ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B9", "B11", "B12")]
 BANDS += ["S1_VV", "S1_VH", "GEDI_AGBD"]
@@ -89,6 +84,42 @@ class DataPreparationTest(unittest.TestCase):
             self.assertEqual(len(manifests), 3)
             self.assertEqual({p.parent.relative_to(root / "processed").as_posix() for p in manifests},
                              {"VietNam/CaMau/2021_2022", "VietNam/CaMau/2022_2023", "VietNam/CanGio/2021_2022"})
+
+    def test_padding_recovers_edges_and_keeps_exact_shot_ids(self):
+        from dataset.prepare_shots import prepare
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "raw" / "VietNam_CanGio_2021_2022_S1_S2_GEDI.tif"
+            original = self.make_tif(source)
+            ids = np.arange(64, dtype=np.int64).reshape(8,8) + 9007199254741001
+            shot = source.with_name(source.name.replace("_S1_S2_GEDI", "_GEDI_shot_number"))
+            with rasterio.open(source) as src:
+                profile = src.profile
+            profile.update(count=1, dtype="int64", nodata=0)
+            with rasterio.open(shot, "w", **profile) as dst:
+                dst.write(ids, 1)
+            manifest = converter.convert_tif(source, root / "processed", patch_size=3, pad_edges=True)
+            self.assertEqual(manifest["patch_count"], 9)
+            self.assertEqual(manifest["omitted_edge_pixels"], {"rows": 0, "columns": 0})
+            prepare(root / "raw", root / "processed" / "VietNam")
+            directory = root / "processed" / "VietNam" / "CanGio" / "2021_2022"
+            reconstructed = np.full((9,9), np.nan)
+            reconstructed_ids = np.zeros((9,9), dtype=np.int64)
+            for row in (0,3,6):
+                for col in (0,3,6):
+                    name = f"r{row:06d}_c{col:06d}.npy"
+                    reconstructed[row:row+3,col:col+3] = np.load(directory / "gedi" / name)
+                    reconstructed_ids[row:row+3,col:col+3] = np.load(directory / "shot_number" / name)
+            expected = original[14].copy()
+            expected[expected < 0] = np.nan
+            np.testing.assert_array_equal(reconstructed[:8,:8], expected)
+            np.testing.assert_array_equal(reconstructed_ids[:8,:8], ids)
+            self.assertTrue(np.isnan(reconstructed[8,:]).all())
+            self.assertTrue(np.isnan(reconstructed[:,8]).all())
+            self.assertTrue((reconstructed_ids[8,:] == 0).all())
+            valid = np.load(directory / "input_valid_mask" / "r000006_c000006.npy")
+            self.assertFalse(valid[2,:].any())
+            self.assertFalse(valid[:,2].any())
 
 
 if __name__ == "__main__":

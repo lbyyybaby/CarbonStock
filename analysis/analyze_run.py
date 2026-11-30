@@ -176,14 +176,25 @@ def audit_dataset(summary, data_root, country_prefix=None):
     No new split is computed. An optional single country level may precede old IDs.
     Counts/statistics are checks, not a byte-level fingerprint of the old dataset.
     """
-    from dataset.sentinel_gedi_canopy import _input_mask, _validated_bounds, valid_gedi_mask
-    from dataset.gedi_context import GediContext, role_masks
-    context_config = GediContext(**summary["config"]["dataset"].get("gedi_context", {}))
+    from dataset.sentinel_gedi import _input_mask, _validated_bounds, valid_gedi_mask
 
     saved = summary["split"]["patches"]
     if not saved or len({row["patch_id"] for row in saved}) != len(saved):
         raise ValueError("Saved split has empty or duplicate patch IDs.")
-    channels = int(summary["config"]["dataset"]["expected_channels"])
+    stored_channels = int(summary["config"]["dataset"]["expected_channels"])
+    selected_indices = tuple(
+        int(index)
+        for index in summary["split"].get(
+            "selected_band_indices", range(stored_channels)
+        )
+    )
+    if (
+        not selected_indices
+        or len(set(selected_indices)) != len(selected_indices)
+        or any(index < 0 or index >= stored_channels for index in selected_indices)
+    ):
+        raise ValueError("Saved split has invalid selected_band_indices.")
+    channels = len(selected_indices)
     max_agbd = summary["config"]["dataset"].get("max_agbd")
     channel_sum, channel_square_sum = np.zeros(channels), np.zeros(channels)
     input_count, patches, resolved = 0, [], set()
@@ -202,7 +213,9 @@ def audit_dataset(summary, data_root, country_prefix=None):
             candidates.append(data_root / prefix / suffix)
         else:
             candidates.extend(data_root.glob("*/" + suffix.as_posix()))
-        candidates = sorted({path.resolve() for path in candidates if path.is_file()})
+        # Retain the dataset-view path: matched-data views may link unchanged
+        # files to the full dataset while masking other labels locally.
+        candidates = sorted({path.absolute() for path in candidates if path.is_file()})
         if len(candidates) != 1:
             raise ValueError(f"Expected one match for {relative}, found {len(candidates)}. "
                              "Use --data-root/--country-prefix to select the original data.")
@@ -219,17 +232,18 @@ def audit_dataset(summary, data_root, country_prefix=None):
             raise ValueError(f"Footprint changed for {relative}.")
         image = np.load(directory / "input" / name, mmap_mode="r", allow_pickle=False)
         target = np.load(directory / "gedi" / name, mmap_mode="r", allow_pickle=False)
-        if image.ndim != 3 or image.shape[0] != channels or image.shape[1:] != target.shape or target.ndim != 2:
+        if (image.ndim != 3 or image.shape[0] != stored_channels
+                or image.shape[1:] != target.shape or target.ndim != 2):
             raise ValueError(f"Invalid array shapes for {relative}.")
         valid_input = _input_mask(image, directory / "input_valid_mask" / name)
-        _, query = role_masks(directory, name, valid_gedi_mask(target, max_agbd) & valid_input, context_config)
+        query = valid_gedi_mask(target, max_agbd) & valid_input
         labels = np.asarray(target[query], dtype=np.float64)
         if labels.size != row["valid_label_pixels"]:
             raise ValueError(f"Label count changed for {relative}: {labels.size} != {row['valid_label_pixels']}.")
         if bool(row["fit_eligible"]) != (row["split"] != "excluded" and labels.size > 0):
             raise ValueError(f"Saved eligibility disagrees with split/count for {relative}.")
         if row["split"] == "train":
-            values = np.asarray(image, dtype=np.float64)[:, valid_input]
+            values = np.asarray(image, dtype=np.float64)[list(selected_indices)][:, valid_input]
             channel_sum += values.sum(axis=1)
             channel_square_sum += np.square(values).sum(axis=1)
             input_count += values.shape[1]

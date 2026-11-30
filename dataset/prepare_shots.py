@@ -1,4 +1,4 @@
-"""Add aligned int64 shot-ID patches to existing processed Sentinel/GEDI data."""
+"""Add aligned int64 shot-ID patches required by the locked split builder."""
 from __future__ import annotations
 
 import argparse
@@ -31,12 +31,24 @@ def prepare(raw_root: Path, processed_root: Path, overwrite: bool = False) -> li
             output.mkdir(exist_ok=True)
             for metadata_path in metadata_paths:
                 metadata = json.loads(metadata_path.read_text())
-                w = metadata["source_window"]
-                window = Window(w["col_off"], w["row_off"], w["width"], w["height"])
-                if not np.allclose(list(shot.window_transform(window))[:6], metadata["transform"], rtol=0, atol=1e-8):
+                window_data = metadata["source_window"]
+                window = Window(
+                    window_data["col_off"], window_data["row_off"],
+                    window_data["width"], window_data["height"],
+                )
+                if not np.allclose(
+                    list(shot.window_transform(window))[:6], metadata["transform"], rtol=0, atol=1e-8
+                ):
                     raise ValueError(f"Patch transform disagrees with source raster: {metadata_path}.")
-                values = shot.read(1, window=window)
-                if values.shape != (w["height"], w["width"]):
+                # GDAL's boundless read can round int64 IDs through float64.
+                # Read the real window without resampling, then pad in NumPy.
+                height = min(int(window.height), shot.height - int(window.row_off))
+                width = min(int(window.width), shot.width - int(window.col_off))
+                if min(height, width) <= 0:
+                    raise ValueError(f"Patch lies outside the shot raster: {metadata_path}.")
+                values = np.zeros((int(window.height), int(window.width)), dtype=shot.dtypes[0])
+                values[:height, :width] = shot.read(1, window=Window(window.col_off, window.row_off, width, height))
+                if values.shape != (window_data["height"], window_data["width"]):
                     raise ValueError(f"Truncated shot window: {metadata_path}.")
                 path = output / metadata_path.with_suffix(".npy").name
                 if path.exists() and not overwrite:
@@ -44,7 +56,10 @@ def prepare(raw_root: Path, processed_root: Path, overwrite: bool = False) -> li
                         raise FileExistsError(f"Different shot data already exists: {path}.")
                 else:
                     np.save(path, values, allow_pickle=False)
-            report = {"directory": str(directory), "source": str(shots[0]), "patch_count": len(metadata_paths), "dtype": shot.dtypes[0]}
+            report = {
+                "directory": str(directory), "source": str(shots[0]),
+                "patch_count": len(metadata_paths), "dtype": shot.dtypes[0],
+            }
             reports.append(report)
             print(json.dumps(report), flush=True)
     if not reports:
@@ -57,5 +72,5 @@ if __name__ == "__main__":
     parser.add_argument("--raw-root", required=True, type=Path)
     parser.add_argument("--processed-root", required=True, type=Path)
     parser.add_argument("--overwrite", action="store_true")
-    args = parser.parse_args()
-    prepare(args.raw_root.resolve(), args.processed_root.resolve(), args.overwrite)
+    arguments = parser.parse_args()
+    prepare(arguments.raw_root.resolve(), arguments.processed_root.resolve(), arguments.overwrite)

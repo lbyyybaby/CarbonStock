@@ -12,14 +12,14 @@ run_dir="$(mktemp -d "$repository_dir/runs/agbd/$(date +%Y-%m-%d_%H-%M-%S)-XXXXX
 export CARBONSTOCK_RUN_DIR="$run_dir"
 
 # Archive the submitted job script alongside its logs and training outputs.
-cp "$repository_dir/train.slurm" "$run_dir/train.slurm"
+cp "$repository_dir/slurm/train.slurm" "$run_dir/train.slurm"
 printf 'Run directory: %s\n' "$run_dir"
 job_id="$(sbatch --parsable \
   --chdir="$repository_dir" \
   --export=ALL \
   --output="$run_dir/train-%j.out" \
   --error="$run_dir/train-%j.err" \
-  "$repository_dir/train.slurm" "$@")"
+  "$repository_dir/slurm/train.slurm" "$@")"
 printf '%s\n' "$job_id" > "$run_dir/slurm_job_id.txt"
 printf 'Submitted batch job: %s\n' "$job_id"
 printf 'Slurm manages this job; you can disconnect SSH after submission.\n'

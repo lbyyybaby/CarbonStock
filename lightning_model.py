@@ -48,7 +48,7 @@ class DepthAnythingV2Module(L.LightningModule):
 
     def __init__(
         self,
-        architecture: Literal["depth_anything"] = "depth_anything",
+        architecture: Literal["depth_anything", "unet"] = "depth_anything",
         encoder: Literal["vits", "vitb", "vitl", "vitg"] = "vits",
         in_channels: int = 14,
         image_size: int = 252,
@@ -66,12 +66,13 @@ class DepthAnythingV2Module(L.LightningModule):
         plateau_patience: int = 2,
         plateau_factor: float = 0.5,
         plateau_min_lr: float = 1e-7,
+        unet_base_channels: int = 16,
         **legacy_hparams: object,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
-        if architecture != "depth_anything":
-            raise ValueError("Only the depth_anything ViT architecture is supported.")
+        if architecture not in {"depth_anything", "unet"}:
+            raise ValueError("architecture must be depth_anything or unet.")
         # Older Plateau checkpoints contain options from exploratory runs.
         # Accept their inactive defaults, and reject changed inference semantics.
         for name, value in {
@@ -103,7 +104,13 @@ class DepthAnythingV2Module(L.LightningModule):
             raise ValueError("model.plateau_min_lr must be finite and nonnegative.")
         self._uses_huggingface = use_huggingface
 
-        if use_huggingface:
+        if architecture == "unet":
+            if pretrained or use_huggingface or checkpoint_path is not None:
+                raise ValueError("U-Net is initialized from scratch; disable pretrained/use_huggingface/checkpoint_path.")
+            from model.unet import UNetRegressor
+
+            self.model = UNetRegressor(in_channels, unet_base_channels)
+        elif use_huggingface:
             if self.size_map[encoder] is None:
                 raise ValueError(f"No Hugging Face model is configured for {encoder}.")
             import transformers

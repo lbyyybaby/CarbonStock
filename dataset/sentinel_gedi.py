@@ -1,3 +1,5 @@
+"""Sentinel imagery and GEDI AGBD datasets with locked splits and sensor selection."""
+
 from __future__ import annotations
 
 import json
@@ -11,7 +13,68 @@ import rasterio
 import torch
 from rasterio.warp import transform_bounds
 from torch.utils.data import DataLoader, Dataset
-from .gedi_context import GediContext, role_masks
+from .split_manifest import split_patch_pairs
+
+
+SENSOR_MODES = ("s1", "s2", "s1_s2")
+
+
+def canonical_sensor_mode(sensor_mode: str) -> str:
+    """Return the stable configuration name for a supported sensor subset."""
+    if not isinstance(sensor_mode, str):
+        raise ValueError(f"sensor_mode must be one of {SENSOR_MODES}.")
+    normalized = sensor_mode.strip().lower().replace("+", "_").replace("-", "_")
+    normalized = {"all": "s1_s2", "s1s2": "s1_s2"}.get(normalized, normalized)
+    if normalized not in SENSOR_MODES:
+        raise ValueError(f"sensor_mode must be one of {SENSOR_MODES}; got {sensor_mode!r}.")
+    return normalized
+
+
+def sensor_band_selection(
+    sensor_mode: str,
+    input_bands: Sequence[str] | None,
+    expected_channels: int,
+) -> tuple[str, tuple[int, ...], tuple[str, ...] | None]:
+    """Resolve a sensor subset by canonical band names, never by assumed positions."""
+    mode = canonical_sensor_mode(sensor_mode)
+    if isinstance(expected_channels, bool) or not isinstance(expected_channels, int) or expected_channels < 1:
+        raise ValueError("expected_channels must be a positive integer.")
+    if input_bands is None:
+        if mode != "s1_s2":
+            raise ValueError(
+                "dataset.expected_input_bands is required for S1-only or S2-only selection."
+            )
+        return mode, tuple(range(expected_channels)), None
+
+    bands = tuple(input_bands)
+    if len(bands) != expected_channels or any(not isinstance(name, str) or not name for name in bands):
+        raise ValueError("expected_input_bands must have one nonempty name per stored input channel.")
+    if len(set(bands)) != len(bands):
+        raise ValueError("expected_input_bands must not contain duplicate band names.")
+    if mode == "s1_s2":
+        indices = tuple(range(expected_channels))
+    else:
+        prefix = "S1_" if mode == "s1" else "S2_"
+        indices = tuple(index for index, name in enumerate(bands) if name.upper().startswith(prefix))
+    if not indices:
+        raise ValueError(f"No {mode.upper()} bands were found in expected_input_bands={list(bands)}.")
+    return mode, indices, tuple(bands[index] for index in indices)
+
+
+def _validated_band_indices(
+    stored_channels: int, input_band_indices: Sequence[int] | None
+) -> tuple[int, ...]:
+    indices = tuple(range(stored_channels)) if input_band_indices is None else tuple(input_band_indices)
+    if (
+        not indices
+        or any(isinstance(index, bool) or not isinstance(index, (int, np.integer)) for index in indices)
+        or len(set(indices)) != len(indices)
+        or any(index < 0 or index >= stored_channels for index in indices)
+    ):
+        raise ValueError(
+            f"input_band_indices must be unique integers in [0, {stored_channels}); got {indices}."
+        )
+    return tuple(int(index) for index in indices)
 
 
 @dataclass(frozen=True)
@@ -24,8 +87,6 @@ class PatchPair:
     metadata_path: Path
     bounds: tuple[float, float, float, float]
     valid_pixels: int
-    context_pixels: int = 0
-    missing_shot_pixels: int = 0
 
     @property
     def patch_id(self) -> str:
@@ -72,7 +133,6 @@ def discover_patch_pairs(
     data_root: str | Path, regions: str | Sequence[str] | None = None,
     expected_channels: int = 14, split_crs: str = "EPSG:32648", max_agbd: float | None = None,
     expected_input_bands: Sequence[str] | None = None,
-    gedi_context: GediContext | None = None,
 ) -> list[PatchPair]:
     """Read processed patches recursively, including country folders and unlabeled patches."""
     root = Path(data_root).expanduser().resolve()
@@ -110,8 +170,6 @@ def discover_patch_pairs(
             if target.ndim != 2 or image.shape[-2:] != target.shape:
                 raise ValueError(f"Spatial mismatch for {region}/{stem}: input={image.shape}, AGBD={target.shape}.")
             valid = valid_gedi_mask(target, max_agbd) & _input_mask(image, files["input_valid_mask"][stem])
-            eligible_count = int(valid.sum())
-            context, valid = role_masks(directory, files["gedi"][stem].name, valid, gedi_context or GediContext())
             metadata_path = files["metadata"][stem]
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             names = metadata.get("bands", {}).get("input")
@@ -123,8 +181,7 @@ def discover_patch_pairs(
                 raise ValueError(f"{metadata_path}: input band order {names} differs from expected {band_order}.")
             bounds = _validated_bounds(metadata, metadata_path, metric_crs)
             pair = PatchPair(region, f"{stem}.npy", files["input"][stem], files["gedi"][stem],
-                             files["input_valid_mask"][stem], metadata_path, bounds, int(valid.sum()),
-                             int(context.sum()), eligible_count - int(valid.sum()) - int(context.sum()))
+                             files["input_valid_mask"][stem], metadata_path, bounds, int(valid.sum()))
             if pair.patch_id in seen_ids:
                 raise ValueError(f"Duplicate patch selection: {pair.patch_id}.")
             seen_ids.add(pair.patch_id)
@@ -134,57 +191,24 @@ def discover_patch_pairs(
     return pairs
 
 
-def geographic_split(
-    pairs: Sequence[PatchPair], train_fraction: float, val_fraction: float, buffer_m: float
-) -> tuple[dict[str, list[PatchPair]], dict]:
-    """Fixed west/east strips based on all footprints, never labels or dates.
-
-    Whole patches intersecting a boundary buffer are excluded from fitting.
-    A zero buffer permits touching partitions; patches straddling a split
-    boundary are still excluded rather than shared between partitions.
-    """
-    if not (0 < train_fraction < 1 and 0 < val_fraction < 1 and train_fraction + val_fraction < 1):
-        raise ValueError("Require train_fraction > 0, val_fraction > 0, and their sum < 1 (independent test).")
-    if not np.isfinite(buffer_m) or buffer_m < 0:
-        raise ValueError("buffer_m must be nonnegative metres (zero disables the boundary buffer).")
-    west = min(pair.bounds[0] for pair in pairs)
-    east = max(pair.bounds[2] for pair in pairs)
-    boundary1 = west + (east - west) * train_fraction
-    boundary2 = west + (east - west) * (train_fraction + val_fraction)
-    half_buffer = buffer_m / 2
-    split = {name: [] for name in ("train", "val", "test", "excluded")}
-    for pair in pairs:
-        left, _, right, _ = pair.bounds
-        if right <= boundary1 - half_buffer:
-            name = "train"
-        elif left >= boundary1 + half_buffer and right <= boundary2 - half_buffer:
-            name = "val"
-        elif left >= boundary2 + half_buffer:
-            name = "test"
-        else:
-            name = "excluded"
-        split[name].append(pair)
-    # Disjoint conservative projected boxes guarantee the buffer for full
-    # footprints, including repeated locations in different acquisition years.
-    separations = {}
-    for left_name, right_name in (("train", "val"), ("val", "test"), ("train", "test")):
-        if split[left_name] and split[right_name]:
-            distance = min(p.bounds[0] for p in split[right_name]) - max(p.bounds[2] for p in split[left_name])
-            if distance < buffer_m - 1e-6:
-                raise ValueError(f"Geographic split violates {buffer_m} m footprint buffer.")
-            separations[f"{left_name}_{right_name}"] = float(distance)
-    return split, {"axis": "projected_x", "boundaries_x_m": [boundary1, boundary2],
-                   "buffer_m": buffer_m, "footprint_x_separation_m": separations}
-
-
-def compute_channel_stats(pairs: Iterable[PatchPair], expected_channels: int) -> tuple[np.ndarray, np.ndarray]:
-    """Training input statistics use the explicit input-valid mask."""
-    channel_sum = np.zeros(expected_channels, dtype=np.float64)
-    channel_squared_sum = np.zeros(expected_channels, dtype=np.float64)
+def compute_channel_stats(
+    pairs: Iterable[PatchPair], expected_channels: int,
+    input_band_indices: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Training-only statistics for selected bands use the common full-input mask."""
+    indices = _validated_band_indices(expected_channels, input_band_indices)
+    channel_sum = np.zeros(len(indices), dtype=np.float64)
+    channel_squared_sum = np.zeros(len(indices), dtype=np.float64)
     pixel_count = 0
     for pair in pairs:
         image = np.asarray(np.load(pair.sentinel_path, mmap_mode="r", allow_pickle=False), dtype=np.float64)
-        values = image[:, _input_mask(image, pair.input_valid_mask_path)]
+        if image.ndim != 3 or image.shape[0] != expected_channels:
+            raise ValueError(
+                f"{pair.sentinel_path} has shape {image.shape}; expected ({expected_channels}, H, W)."
+            )
+        # Compute validity before selection so every sensor ablation uses the
+        # same eligible target pixels, even if an unused channel is non-finite.
+        values = image[list(indices)][:, _input_mask(image, pair.input_valid_mask_path)]
         channel_sum += values.sum(axis=1)
         channel_squared_sum += np.square(values).sum(axis=1)
         pixel_count += values.shape[1]
@@ -195,8 +219,9 @@ def compute_channel_stats(pairs: Iterable[PatchPair], expected_channels: int) ->
     return mean.astype(np.float32), np.sqrt(np.maximum(variance, 1e-12)).astype(np.float32)
 
 
-def compute_target_stats(pairs: Iterable[PatchPair], quantile: float, max_agbd: float | None = None,
-                         gedi_context: GediContext | None = None) -> tuple[float, float, int]:
+def compute_target_stats(
+    pairs: Iterable[PatchPair], quantile: float, max_agbd: float | None = None,
+) -> tuple[float, float, int]:
     if not 0 < quantile <= 1:
         raise ValueError("target_scale_quantile must be in (0, 1].")
     values = []
@@ -204,7 +229,6 @@ def compute_target_stats(pairs: Iterable[PatchPair], quantile: float, max_agbd: 
         image = np.load(pair.sentinel_path, mmap_mode="r", allow_pickle=False)
         target = np.load(pair.gedi_path, mmap_mode="r", allow_pickle=False)
         valid = valid_gedi_mask(target, max_agbd) & _input_mask(image, pair.input_valid_mask_path)
-        _, valid = role_masks(pair.gedi_path.parent.parent, pair.name, valid, gedi_context or GediContext())
         values.append(np.asarray(target[valid], dtype=np.float64))
     labels = np.concatenate(values)
     if not labels.size:
@@ -217,14 +241,19 @@ def compute_target_stats(pairs: Iterable[PatchPair], quantile: float, max_agbd: 
 
 class GediSentinelDataset(Dataset):
     def __init__(self, pairs: Sequence[PatchPair], mean: np.ndarray, std: np.ndarray,
-                 max_agbd: float | None = None, gedi_context: GediContext | None = None,
-                 target_scale: float = 1.0) -> None:
+                 max_agbd: float | None = None,
+                 input_band_indices: Sequence[int] | None = None) -> None:
         self.pairs = list(pairs)
         self.max_agbd = max_agbd
-        self.gedi_context = gedi_context or GediContext()
-        if not np.isfinite(target_scale) or target_scale <= 0:
-            raise ValueError("target_scale must be finite and positive.")
-        self.target_scale = target_scale
+        mean = np.asarray(mean, dtype=np.float32)
+        std = np.asarray(std, dtype=np.float32)
+        if mean.ndim != 1 or std.shape != mean.shape or not np.isfinite(mean).all():
+            raise ValueError("Normalization mean/std must be finite one-dimensional arrays of equal length.")
+        if not np.isfinite(std).all() or np.any(std <= 0):
+            raise ValueError("Normalization standard deviations must be finite and positive.")
+        self.input_band_indices = None if input_band_indices is None else tuple(input_band_indices)
+        if self.input_band_indices is not None and len(self.input_band_indices) != len(mean):
+            raise ValueError("input_band_indices must have one entry per normalization channel.")
         self.mean = torch.from_numpy(mean).view(-1, 1, 1)
         self.std = torch.from_numpy(std).view(-1, 1, 1)
 
@@ -235,19 +264,20 @@ class GediSentinelDataset(Dataset):
         pair = self.pairs[index]
         image_np = np.asarray(np.load(pair.sentinel_path, allow_pickle=False), dtype=np.float32)
         target_np = np.asarray(np.load(pair.gedi_path, allow_pickle=False), dtype=np.float32)
+        if image_np.ndim != 3:
+            raise ValueError(f"{pair.sentinel_path} must have shape (channels, H, W).")
         input_valid = _input_mask(image_np, pair.input_valid_mask_path)
         valid = valid_gedi_mask(target_np, self.max_agbd) & input_valid
-        context, valid = role_masks(pair.gedi_path.parent.parent, pair.name, valid, self.gedi_context)
-        image = torch.from_numpy(image_np.copy())
+        indices = _validated_band_indices(image_np.shape[0], self.input_band_indices)
+        if len(indices) != self.mean.shape[0]:
+            raise ValueError(
+                "Selected input bands do not match normalization channels; pass input_band_indices "
+                "when loading a sensor-ablation run."
+            )
+        image = torch.from_numpy(image_np[list(indices)].copy())
         image = torch.where(torch.isfinite(image), image, self.mean)
         image = (image - self.mean) / self.std
         image[:, ~torch.from_numpy(input_valid.copy())] = 0.0
-        if self.gedi_context.enabled:
-            context_values = np.zeros_like(target_np)
-            context_values[context] = target_np[context] / self.target_scale
-            image = torch.cat((image, torch.from_numpy(context_values).unsqueeze(0),
-                               torch.from_numpy(context.astype(np.float32)).unsqueeze(0)))
-            target_np = np.where(valid, target_np, np.nan)
         return {"image": image, "mask": torch.from_numpy(target_np.copy()),
                 "valid_mask": torch.from_numpy(valid.copy()), "patch_id": pair.patch_id}
 
@@ -256,54 +286,68 @@ class GediSentinelDataModule(L.LightningDataModule):
     def __init__(
         self, data_root: str, regions: str | Sequence[str] | None = None,
         expected_channels: int = 14, batch_size: int = 1, num_workers: int = 0,
-        train_fraction: float = 0.6, val_fraction: float = 0.2, buffer_m: float = 1000.0,
         split_crs: str = "EPSG:32648", target_scale_quantile: float = 0.95,
         max_agbd: float | None = None,
         expected_input_bands: Sequence[str] | None = None,
-        gedi_context: dict | None = None,
+        sensor_mode: str = "s1_s2",
+        split_manifest_dir: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.data_root, self.regions = data_root, regions
         self.expected_channels, self.batch_size, self.num_workers = expected_channels, batch_size, num_workers
-        self.train_fraction, self.val_fraction, self.buffer_m = train_fraction, val_fraction, buffer_m
         self.split_crs, self.target_scale_quantile = split_crs, target_scale_quantile
         self.max_agbd = max_agbd
-        self.expected_input_bands = expected_input_bands
-        self.gedi_context = GediContext(**(gedi_context or {}))
-        self.input_channels = expected_channels + (2 if self.gedi_context.enabled else 0)
+        self.expected_input_bands = None if expected_input_bands is None else tuple(expected_input_bands)
+        if split_manifest_dir is None:
+            raise ValueError("split_manifest_dir is required; paper runs never create a split at training time.")
+        self.split_manifest_dir = split_manifest_dir
+        self.sensor_mode, self.input_band_indices, selected_names = sensor_band_selection(
+            sensor_mode, self.expected_input_bands, expected_channels
+        )
+        self.selected_input_bands = selected_names
+        self.input_channels = len(self.input_band_indices)
         self._is_ready = False
 
     def setup(self, stage: str | None = None) -> None:
         if self._is_ready:
             return
         all_pairs = discover_patch_pairs(self.data_root, self.regions, self.expected_channels, self.split_crs,
-                                         self.max_agbd, self.expected_input_bands, self.gedi_context)
-        geographic, audit = geographic_split(all_pairs, self.train_fraction, self.val_fraction, self.buffer_m)
+                                         self.max_agbd, self.expected_input_bands)
+        geographic, audit = split_patch_pairs(all_pairs, self.split_manifest_dir)
         labeled = {name: [p for p in geographic[name] if p.valid_pixels > 0] for name in ("train", "val", "test")}
         for name, pairs in labeled.items():
             if not pairs:
-                raise ValueError(f"Geographic {name} region has no valid AGBD labels after the {self.buffer_m:g} m buffer. "
-                                 "Select larger regions or revise geographic fractions/buffer; no random split fallback is used.")
+                raise ValueError(
+                    f"{name} has no valid AGBD labels in locked manifest {self.split_manifest_dir}. "
+                    "Revise the versioned split protocol; no random fallback is used."
+                )
         # Include unlabeled inputs only from the training geographic region;
         # held-out inputs and labels never influence normalization/scaling.
-        mean, std = compute_channel_stats(geographic["train"], self.expected_channels)
-        self.target_scale, self.train_target_mean, train_labels = compute_target_stats(labeled["train"], self.target_scale_quantile, self.max_agbd, self.gedi_context)
+        mean, std = compute_channel_stats(
+            geographic["train"], self.expected_channels, self.input_band_indices
+        )
+        self.target_scale, self.train_target_mean, train_labels = compute_target_stats(
+            labeled["train"], self.target_scale_quantile, self.max_agbd
+        )
         for name, pairs in labeled.items():
-            setattr(self, f"{name}_dataset", GediSentinelDataset(pairs, mean, std, self.max_agbd, self.gedi_context, self.target_scale))
-        self.predict_dataset = GediSentinelDataset(all_pairs, mean, std, self.max_agbd, self.gedi_context, self.target_scale)
+            setattr(self, f"{name}_dataset", GediSentinelDataset(
+                pairs, mean, std, self.max_agbd, self.input_band_indices,
+            ))
+        self.predict_dataset = GediSentinelDataset(
+            all_pairs, mean, std, self.max_agbd, self.input_band_indices,
+        )
         self.normalization_mean, self.normalization_std = mean, std
         self.split_summary = {
-            **audit, "split_crs": self.split_crs, "train_fraction": self.train_fraction,
-            "val_fraction": self.val_fraction, "target": "agbd", "target_units": "Mg/ha",
+            **audit,
+            "split_scope": "manifest",
+            "split_crs": self.split_crs,
+            "target": "agbd", "target_units": "Mg/ha",
             "max_agbd": self.max_agbd,
-            "gedi_context": {
-                "enabled": self.gedi_context.enabled, "sampler": "splitmix64_v1",
-                "context_fraction": self.gedi_context.context_fraction, "seed": self.gedi_context.seed,
-                "counts": {name: {"context_pixels": sum(p.context_pixels for p in pairs),
-                                  "query_pixels": sum(p.valid_pixels for p in pairs),
-                                  "missing_shot_pixels": sum(p.missing_shot_pixels for p in pairs)}
-                           for name, pairs in geographic.items()},
-            },
+            "sensor_mode": self.sensor_mode,
+            "stored_input_bands": list(self.expected_input_bands) if self.expected_input_bands else None,
+            "selected_input_bands": list(self.selected_input_bands) if self.selected_input_bands else None,
+            "selected_band_indices": list(self.input_band_indices),
+            "model_input_channels": self.input_channels,
             "target_scale": self.target_scale, "target_scale_quantile": self.target_scale_quantile,
             "train_target_mean": self.train_target_mean, "train_label_pixels": train_labels,
             "normalization_mean": mean.tolist(), "normalization_std": std.tolist(),

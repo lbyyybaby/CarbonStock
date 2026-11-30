@@ -166,6 +166,8 @@ offline_models/
 
 # Generated training runs and root-level fallback Slurm logs.
 /runs/
+/manifests/
+/validation/
 /train-*.out
 /train-*.err
 /slurm-*.out

@@ -1,0 +1,12 @@
+# Same data, objective and stopping protocol as ViT; LR selected on source val.
+defaults:
+  - default
+  - _self_
+
+model:
+  architecture: unet
+  unet_base_channels: 16
+  lr: 1.0e-3
+  pretrained: false
+  use_huggingface: false
+  hf_model_path: null

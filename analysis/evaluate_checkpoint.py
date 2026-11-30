@@ -45,7 +45,7 @@ def load_model(path, summary, hf_override):
         if not np.isclose(parameters[key], summary[key], rtol=1e-6, atol=1e-6):
             raise ValueError(f"Checkpoint and data_summary.json disagree about {key}.")
     defaults = dict.fromkeys(("architecture", "encoder", "in_channels", "image_size", "use_huggingface"))
-    defaults.update(output_activation="relu", input_adaptation="random", loss_function="mse")
+    defaults.update(output_activation="relu", input_adaptation="random", loss_function="mse", unet_base_channels=16)
     # Inference options without tensors must also match when restoring weights.
     for key, default in defaults.items():
         if parameters.get(key, default) != summary["config"]["model"].get(key, default):
@@ -128,8 +128,7 @@ def main():
 
     import torch
     from torch.utils.data import DataLoader
-    from dataset.sentinel_gedi_canopy import GediSentinelDataset, PatchPair
-    from dataset.gedi_context import GediContext
+    from dataset.sentinel_gedi import GediSentinelDataset, PatchPair
     from rasterio.warp import transform
 
     torch.set_num_threads(args.cpu_threads)
@@ -157,8 +156,7 @@ def main():
     dataset = GediSentinelDataset(pairs, np.asarray(summary["normalization_mean"], dtype=np.float32),
                                  np.asarray(summary["normalization_std"], dtype=np.float32),
                                  max_agbd=summary["config"]["dataset"].get("max_agbd"),
-                                 gedi_context=GediContext(**summary["config"]["dataset"].get("gedi_context", {})),
-                                 target_scale=summary["target_scale"])
+                                 input_band_indices=summary["split"].get("selected_band_indices"))
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=args.num_workers,
                         pin_memory=device == "cuda")
     output = (args.output_dir or run / "evaluation").expanduser().resolve()

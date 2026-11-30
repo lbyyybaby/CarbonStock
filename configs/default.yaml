@@ -11,21 +11,19 @@ early_stopping:
 
 dataset:
   # Resolved relative to this repository, even if Hydra changes the run directory.
-  data_root: ../../data/CarbonStock/processed/VietNam/CaMau
+  data_root: ../../data/CarbonStock/experiments/q2-2026-11-25/processed/VietNam
   regions: null
+  # Working manifests live with data; reports retain immutable provenance copies.
+  # Pair the locked Q2 manifest with its repaired processed release.
+  split_manifest_dir: ../../data/CarbonStock/manifests/q2/scenarios_q2/within_camau
   expected_channels: 14
+  # s1 (VV/VH), s2 (12 optical bands), or s1_s2 (all 14 bands).
+  sensor_mode: s1_s2
   batch_size: 4
   num_workers: 4
-  train_fraction: 0.6
-  val_fraction: 0.2
-  buffer_m: 1000.0
   split_crs: EPSG:32648
   target_scale_quantile: 0.95
   max_agbd: 500.0  # Exclude labels >500 Mg/ha; null disables this filter.
-  gedi_context:
-    enabled: false
-    context_fraction: 0.2  # Fraction of eligible shots, not raster pixels; must be <1.
-    seed: 42
   expected_input_bands: [S2_B1, S2_B2, S2_B3, S2_B4, S2_B5, S2_B6, S2_B7, S2_B8, S2_B8A, S2_B9, S2_B11, S2_B12, S1_VV, S1_VH]
 
 model:

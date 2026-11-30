@@ -36,6 +36,10 @@ def main(config: DictConfig) -> None:
 
     dataset_config = OmegaConf.to_container(config.dataset, resolve=True)
     dataset_config["data_root"] = resolve_repository_path(dataset_config["data_root"])
+    if dataset_config.get("split_manifest_dir"):
+        dataset_config["split_manifest_dir"] = resolve_repository_path(
+            dataset_config["split_manifest_dir"]
+        )
     model_config = OmegaConf.to_container(config.model, resolve=True)
     for path_key in ("hf_model_path", "checkpoint_path"):
         if model_config.get(path_key):
@@ -46,7 +50,7 @@ def main(config: DictConfig) -> None:
     data_started = time.perf_counter()
     data_module.setup("fit")
     data_setup_seconds = time.perf_counter() - data_started
-    # Disk patches retain 14 Sentinel bands; context adds two channels at load time.
+    # Disk patches retain 14 bands; the selected sensor subset determines model width.
     config.model.in_channels = data_module.input_channels
     model_config["in_channels"] = data_module.input_channels
     model_config["target_scale"] = data_module.target_scale
@@ -133,10 +137,12 @@ def main(config: DictConfig) -> None:
         "package_versions": {name: version(name) for name in ("torch", "torchvision", "lightning", "transformers", "numpy", "rasterio")},
         "cuda_version": torch.version.cuda,
         "gpu_name": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+        "model_parameter_count": sum(parameter.numel() for parameter in model.parameters()),
         "data_setup_seconds": data_setup_seconds,
         "model_setup_seconds": model_setup_seconds,
         "source_sha256": {name: hashlib.sha256((repository_root / name).read_bytes()).hexdigest()
-                          for name in ("main.py", "lightning_model.py", "dataset/sentinel_gedi_canopy.py")},
+                          for name in ("main.py", "lightning_model.py", "dataset/sentinel_gedi.py",
+                                       *(("model/unet.py",) if config.model.architecture == "unet" else ()))},
     }
     (output_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8"
