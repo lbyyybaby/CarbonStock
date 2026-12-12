@@ -49,10 +49,15 @@ def main(config: DictConfig) -> None:
     # Split first: neither normalization nor biomass scale may see val/test.
     data_started = time.perf_counter()
     data_module.setup("fit")
+    if config.run_test and not len(data_module.test_dataset):
+        raise ValueError("No independent test is attached. Train with run_test=false, then use analysis.evaluate_independent for Indonesia.")
     data_setup_seconds = time.perf_counter() - data_started
     # Disk patches retain 14 bands; the selected sensor subset determines model width.
     config.model.in_channels = data_module.input_channels
     model_config["in_channels"] = data_module.input_channels
+    if model_config["architecture"].startswith("softcon_"):
+        model_config["input_bands"] = list(data_module.selected_input_bands)
+        config.model.input_bands = list(data_module.selected_input_bands)
     model_config["target_scale"] = data_module.target_scale
     model_config["train_target_mean"] = data_module.train_target_mean
     train_counts = data_module.split_summary["counts"]["train"]
@@ -62,6 +67,9 @@ def main(config: DictConfig) -> None:
     model_setup_seconds = time.perf_counter() - model_started
     output_dir = Path(resolve_repository_path(config.output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)
+    training_statistics = data_module.export_training_statistics(output_dir / "training_statistics.json")
+    model.hparams.training_statistics_sha256 = training_statistics["payload_sha256"]
+    OmegaConf.save(config, output_dir / "resolved_config.yaml", resolve=True)
     summary = {
         "target": "agbd", "target_units": "Mg/ha",
         "target_scale": data_module.target_scale,
@@ -70,6 +78,8 @@ def main(config: DictConfig) -> None:
         "normalization_mean": data_module.normalization_mean.tolist(),
         "normalization_std": data_module.normalization_std.tolist(),
         "split": data_module.split_summary,
+        "model_provenance": getattr(model.model, "provenance", None),
+        "training_statistics_sha256": training_statistics["payload_sha256"],
         "config": OmegaConf.to_container(config, resolve=True),
     }
     (output_dir / "data_summary.json").write_text(
@@ -137,12 +147,17 @@ def main(config: DictConfig) -> None:
         "package_versions": {name: version(name) for name in ("torch", "torchvision", "lightning", "transformers", "numpy", "rasterio")},
         "cuda_version": torch.version.cuda,
         "gpu_name": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+        "peak_cuda_memory_allocated_bytes": torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
         "model_parameter_count": sum(parameter.numel() for parameter in model.parameters()),
+        "trainable_parameter_count": sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad),
         "data_setup_seconds": data_setup_seconds,
         "model_setup_seconds": model_setup_seconds,
         "source_sha256": {name: hashlib.sha256((repository_root / name).read_bytes()).hexdigest()
                           for name in ("main.py", "lightning_model.py", "dataset/sentinel_gedi.py",
-                                       *(("model/unet.py",) if config.model.architecture == "unet" else ()))},
+                                       "dataset/split_manifest.py",
+                                       *(("model/unet.py",) if config.model.architecture == "unet" else ()),
+                                       *(("model/softcon_fusion.py", "model/dpt.py")
+                                         if config.model.architecture.startswith("softcon_") else ()))},
     }
     (output_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8"

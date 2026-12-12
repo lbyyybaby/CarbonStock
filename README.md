@@ -63,6 +63,92 @@ Place the local Hugging Face `config.json` under
 `offline_models/depth-any-canopy-small/`. The paper model is initialized from
 scratch; the local file defines the architecture without a network request.
 
+## SoftCon fusion for Vietnam training and independent Indonesia testing
+
+The additional `softcon_vit_dpt` and `softcon_resnet_unet` architectures use
+separate TorchGeo SoftCon encoders for S1 and S2. At each spatial stage, their
+features are concatenated and projected before the DPT or U-Net decoder.
+The input remains twelve named S2 SR bands followed by VV/VH. The S2 stem
+copies all retained pretrained kernels by band name and drops B10 exactly;
+it does not initialize a new 14-channel stem. ViT interpolates the pretrained
+224 positional grid to 252. ResNet pads 252 to 256 and crops its prediction.
+
+Install `requirements-softcon.txt` in a dedicated environment. It selects
+TorchGeo 0.8.1 on Python 3.11 or 0.10.1 on Python 3.12+, with timm 1.0.12.
+Both TorchGeo versions reference the same four pinned SoftCon checkpoint URLs.
+Weights are cached under `$TORCH_HOME/hub/checkpoints` for offline Slurm runs.
+Decoder and fusion parameters are new. `encoder_mode=frozen` freezes both
+encoders; `partial` unfreezes the final two ViT blocks or final ResNet stage
+in the supplied configurations. Encoder LR is 0.1 times decoder LR, and
+encoder BatchNorm running statistics remain fixed for small batches.
+
+The explicit transfer preprocessing is per-band z-score computed from valid
+Vietnam **train** inputs, including unlabeled train patches. Target scale and
+mean use eligible train labels only. TorchGeo's fixed pretraining statistics,
+classification crops and resize transforms are not applied. SoftCon S2 TOA
+pretraining is transferred to S2 SR; frozen-encoder quality must be assessed
+on Vietnam validation under this declared preprocessing choice.
+
+Create a new manifest without changing the Q2 source:
+
+```bash
+python -m dataset.build_vn_training_manifest \
+  --base-manifest-dir ../../data/CarbonStock/manifests/q2/base_q2 \
+  --output-dir ../../data/CarbonStock/manifests/vn_softcon_v1 \
+  --data-root ../../data/CarbonStock/experiments/q2-2026-11-25/processed/VietNam
+```
+
+The exported `vn_softcon_v1` already exists in the workspace. It preserves
+the old validation file byte-for-byte and merges old train plus old test
+into train. It has 2,364 train patches (477 labeled; 78,028 label pixels)
+and 588 validation patches (158 labeled; 18,970 label pixels). Shot, block,
+component and patch membership overlap checks are fatal. The optional raw
+data audit verifies shot arrays and reports full input-footprint overlap;
+`--require-no-footprint-overlap` additionally gates publication on that check.
+There is no Vietnam independent test in this protocol.
+
+Run any of the four full configurations:
+
+```bash
+bash submit_train.sh --config-name=softcon_vit_dpt
+bash submit_train.sh --config-name=softcon_vit_dpt_partial
+bash submit_train.sh --config-name=softcon_resnet_unet
+bash submit_train.sh --config-name=softcon_resnet_unet_partial
+```
+
+Each run writes `resolved_config.yaml`, `data_summary.json`,
+`training_statistics.json`, `metrics.json`, history and a best-validation
+checkpoint. Checkpoints bind the statistics payload checksum. `run_test=false`
+and `allow_empty_test=true` allow training before Indonesia data exists.
+Calling the fit data module's test loader without an independent test fails.
+
+For later East Indonesia evaluation, provide a processed root containing
+only the selected AOIs, the same 14 named bands, explicit valid masks, GEDI
+labels and aligned int64/uint64 `shot_number` arrays. Select the appropriate
+projected CRS for those AOIs; EPSG:32752 is the default, not a universal CRS
+for East Indonesia. Create a separate locked test manifest, then evaluate:
+
+```bash
+python -m dataset.build_independent_test_manifest \
+  --data-root /path/to/east_indonesia_processed \
+  --statistics-path /path/to/vietnam_run/training_statistics.json \
+  --output-dir /path/to/independent_test_manifest --split-crs EPSG:32752
+python -m analysis.evaluate_independent \
+  --checkpoint /path/to/vietnam_run/checkpoints/best-epoch=NNN.ckpt \
+  --statistics-path /path/to/vietnam_run/training_statistics.json \
+  --data-root /path/to/east_indonesia_processed \
+  --split-manifest-dir /path/to/independent_test_manifest \
+  --regions AOI/period --split-crs EPSG:32752 \
+  --output-dir /path/to/independent_evaluation --accelerator gpu
+```
+
+The independent loader never fits normalization or label statistics. It
+checks country, exact shot arrays and IDs, band order, test-only membership,
+and footprint separation from all Vietnam train/validation inputs. Evaluation
+checks the checkpoint/statistics binding and restores trained weights strictly
+without downloading pretrained weights. Choose models and hyperparameters
+using Vietnam validation before running this independent test.
+
 ## Data and locked splits
 
 Working manifests live under `../../data/CarbonStock/manifests/<release>/`,
@@ -188,6 +274,69 @@ python -m analysis.shot_metrics --runs-root /path/to/unet/runs/full \
 
 The reference prediction checksums must match. Outputs include paired U-Net
 comparisons against ViT, RF and XGBoost, plus all three sensor modes and AGBD bins.
+
+## Southern Vietnam pooled benchmark
+
+`experiments.south_vietnam` treats Ca Mau and Can Gio as two AOIs in one
+Southern Vietnam domain. It retains the original Q2 train/validation/test
+membership and trains new models. Do not use checkpoints from
+`vn_softcon_v1`, whose training data include the old Q2 test, to score this
+benchmark. Because that test was used in a historical development branch,
+describe this study as a retrospective benchmark, not an untouched external
+test.
+
+The new workflow compares RF/XGBoost and ViT-S/14–DPT/ResNet50–U-Net with
+random and SoftCon initialization, S1/S2/S1+S2 inputs, and seeds 42/43/44.
+Whole validation connected components are reserved for interval calibration
+before fitting. Checkpoints and learning rates use only the remaining tuning
+validation, with the mean of the two AOI-specific equal-shot RMSE values as
+the selection criterion. The selected full-budget recipe is fixed across
+sensors and label-budget experiments.
+
+The stages are `prepare`, short GPU `smoke`, full `fit` on the generated
+`pilot_tasks.json`, `freeze`, `fit` on `tasks.json`, and `evaluate`.
+`freeze` requires every pilot to complete; evaluation refuses to run until
+all planned fits complete. Slurm orchestration should additionally verify
+unit tests and all sensor/encoder smoke routes before submitting pilots.
+
+```bash
+python -m experiments.south_vietnam prepare \
+  --root /path/to/south_vietnam_run \
+  --data-root /path/to/q2/processed/VietNam \
+  --base-manifest /path/to/manifests/q2/base_q2
+
+# Run each generated pilot index on an allocated GPU, then freeze recipes.
+python -m experiments.south_vietnam fit \
+  --root /path/to/south_vietnam_run \
+  --task-file /path/to/south_vietnam_run/pilot_tasks.json --index 0
+python -m experiments.south_vietnam freeze --root /path/to/south_vietnam_run
+
+# Run every task index; tree tasks use CPU, neural tasks use an allocated GPU.
+python -m experiments.south_vietnam fit \
+  --root /path/to/south_vietnam_run --index 0
+python -m experiments.south_vietnam evaluate \
+  --root /path/to/south_vietnam_run --index 0
+
+python -m analysis.summarize_south_vietnam \
+  --root /path/to/south_vietnam_run \
+  --output-dir /path/to/south_vietnam_run/results --replicates 2000
+```
+
+The planned matrix contains 66 full-budget tasks and 36 reduced-label tasks.
+The learning curves use nested AOI-stratified shot budgets of 10%, 25%, 50%
+and 100%, with sample seed `10000 + model_seed`. Their spread combines sample
+selection and training variation. Normalization retains all original train
+inputs, while target statistics and loss use only the selected training
+labels. The learning curves are conditional on a full-budget-selected recipe;
+they do not include the label cost of developing that recipe.
+
+Report equal-shot metrics for pooled Southern Vietnam and each AOI; distinguish
+the pooled metric from the AOI-macro selection criterion. Calibration coverage
+is empirical under spatial dependence. In this version the Cần Giờ calibration
+set has only 33 shots in one component. No cross-domain transfer or LORO claim
+is supported before additional geographic domains become available. The full
+scope and limitations are recorded in
+[`protocol.md`](../../reports/2026-12-01/south_vietnam/protocol.md).
 
 ## License
 

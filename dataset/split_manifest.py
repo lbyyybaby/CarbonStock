@@ -75,7 +75,9 @@ def _read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
-def load_patch_assignments(manifest_dir: str | Path) -> tuple[dict[str, dict], dict]:
+def load_patch_assignments(
+    manifest_dir: str | Path, *, required_splits: Sequence[str] = ("train", "val", "test"),
+) -> tuple[dict[str, dict], dict]:
     """Verify a lock and return exact patch-to-split assignments.
 
     Base manifests use ``patches.jsonl`` and ``split``. Composed experiment
@@ -114,7 +116,9 @@ def load_patch_assignments(manifest_dir: str | Path) -> tuple[dict[str, dict], d
         name: sum(row["split"] == name for row in assignments.values())
         for name in SPLITS
     }
-    for required in ("train", "val", "test"):
+    if any(name not in SPLITS for name in required_splits):
+        raise ValueError(f"Unknown required split: {required_splits!r}.")
+    for required in required_splits:
         if counts[required] == 0:
             raise ValueError(f"Manifest scenario has no {required} patches.")
     return assignments, {
@@ -123,14 +127,16 @@ def load_patch_assignments(manifest_dir: str | Path) -> tuple[dict[str, dict], d
         "assignment_sha256": _sha256(rows_path),
         "lock_file": lock_path.name,
         "patch_counts": counts,
+        "required_splits": list(required_splits),
     }
 
 
 def split_patch_pairs(
     pairs: Sequence[object], manifest_dir: str | Path,
+    *, required_splits: Sequence[str] = ("train", "val", "test"),
 ) -> tuple[dict[str, list], dict]:
     """Match a complete discovered patch inventory to locked assignments."""
-    assignments, audit = load_patch_assignments(manifest_dir)
+    assignments, audit = load_patch_assignments(manifest_dir, required_splits=required_splits)
     by_id = {}
     for pair in pairs:
         patch_id = getattr(pair, "patch_id", None)

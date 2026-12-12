@@ -48,7 +48,9 @@ class DepthAnythingV2Module(L.LightningModule):
 
     def __init__(
         self,
-        architecture: Literal["depth_anything", "unet"] = "depth_anything",
+        architecture: Literal[
+            "depth_anything", "unet", "softcon_vit_dpt", "softcon_resnet_unet", "softcon_resnet_unet_s2x2",
+        ] = "depth_anything",
         encoder: Literal["vits", "vitb", "vitl", "vitg"] = "vits",
         in_channels: int = 14,
         image_size: int = 252,
@@ -67,12 +69,22 @@ class DepthAnythingV2Module(L.LightningModule):
         plateau_factor: float = 0.5,
         plateau_min_lr: float = 1e-7,
         unet_base_channels: int = 16,
+        input_bands: list[str] | None = None,
+        encoder_mode: Literal["frozen", "partial", "full"] = "frozen",
+        encoder_trainable_stages: int = 1,
+        encoder_lr_factor: float = 0.1,
+        decoder_channels: int = 64,
+        training_statistics_sha256: str | None = None,
         **legacy_hparams: object,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
-        if architecture not in {"depth_anything", "unet"}:
-            raise ValueError("architecture must be depth_anything or unet.")
+        if architecture not in {
+            "depth_anything", "unet", "softcon_vit_dpt", "softcon_resnet_unet", "softcon_resnet_unet_s2x2",
+        }:
+            raise ValueError(f"Unsupported architecture: {architecture!r}.")
+        if not math.isfinite(encoder_lr_factor) or encoder_lr_factor <= 0:
+            raise ValueError("model.encoder_lr_factor must be finite and positive.")
         # Older Plateau checkpoints contain options from exploratory runs.
         # Accept their inactive defaults, and reject changed inference semantics.
         for name, value in {
@@ -104,7 +116,20 @@ class DepthAnythingV2Module(L.LightningModule):
             raise ValueError("model.plateau_min_lr must be finite and nonnegative.")
         self._uses_huggingface = use_huggingface
 
-        if architecture == "unet":
+        if architecture.startswith("softcon_"):
+            if in_channels not in (2, 12, 14) or use_huggingface or checkpoint_path is not None:
+                raise ValueError("SoftCon requires 2, 12 or 14 S1/S2 bands, use_huggingface=false and checkpoint_path=null.")
+            from model.softcon_fusion import DUAL_S2_ARCHITECTURE, SoftConFusionRegressor
+
+            if architecture == DUAL_S2_ARCHITECTURE and in_channels != 12:
+                raise ValueError("The dual-S2 control requires in_channels=12.")
+
+            self.model = SoftConFusionRegressor(
+                architecture=architecture, pretrained=pretrained, input_bands=input_bands,
+                encoder_mode=encoder_mode, encoder_trainable_stages=encoder_trainable_stages,
+                image_size=image_size, decoder_channels=decoder_channels,
+            )
+        elif architecture == "unet":
             if pretrained or use_huggingface or checkpoint_path is not None:
                 raise ValueError("U-Net is initialized from scratch; disable pretrained/use_huggingface/checkpoint_path.")
             from model.unet import UNetRegressor
@@ -221,8 +246,17 @@ class DepthAnythingV2Module(L.LightningModule):
         print(f"Loaded {len(compatible)}/{len(current)} compatible checkpoint tensors.")
 
     def configure_optimizers(self) -> dict[str, object]:
+        if self.hparams.architecture.startswith("softcon_"):
+            groups = [{"params": list(self.model.decoder_parameters()), "lr": self.hparams.lr, "name": "fusion_decoder"}]
+            encoder_parameters = [p for p in self.model.encoder_parameters() if p.requires_grad]
+            if encoder_parameters:
+                groups.append({"params": encoder_parameters,
+                               "lr": self.hparams.lr * self.hparams.encoder_lr_factor,
+                               "name": "encoders"})
+        else:
+            groups = [p for p in self.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(
-            self.parameters(),
+            groups,
             lr=self.hparams.lr,
             betas=(0.9, 0.999),
             weight_decay=0.01,

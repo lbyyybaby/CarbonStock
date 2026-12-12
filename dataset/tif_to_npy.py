@@ -17,6 +17,10 @@ DATA_ROOT = Path(__file__).resolve().parents[3] / "data" / "CarbonStock"
 RAW_DIR = DATA_ROOT / "raw"
 PATCH_SIZE = 252
 INPUT_BANDS = 14
+UNNAMED_EXPORT_BANDS = (
+    "S2_B1", "S2_B2", "S2_B3", "S2_B4", "S2_B5", "S2_B6", "S2_B7",
+    "S2_B8", "S2_B8A", "S2_B9", "S2_B11", "S2_B12", "S1_VV", "S1_VH", "GEDI_AGBD",
+)
 GEDI_NODATA = -9999.0  # Fallback even when the TIFF has no nodata metadata.
 OUTPUT_FOLDERS = ("input", "gedi", "input_valid_mask", "metadata")
 QUALITY_FLAGS = {"algorithm_run_flag": 1, "l4_quality_flag": 1, "degrade_flag": 0}
@@ -34,9 +38,11 @@ def agbd_metadata(provenance: str | None = None, method: str = "not_verified") -
     }
 
 
-def label_band_contract(src, quality_filtered_provenance: str | None) -> tuple[int, dict, dict]:
+def label_band_contract(
+    band_names: tuple[str | None, ...], quality_filtered_provenance: str | None,
+) -> tuple[int, dict, dict]:
     """Read 14 Sentinel bands and a named AGBD band; quality bands are optional."""
-    names = [(name or "").strip().lower().removeprefix("gedi_") for name in src.descriptions]
+    names = [(name or "").strip().lower().removeprefix("gedi_") for name in band_names]
     targets = [i for i, name in enumerate(names) if i >= INPUT_BANDS and name == "agbd"]
     if len(targets) != 1:
         raise ValueError("Expected 14 Sentinel bands and exactly one AGBD or GEDI_AGBD band after them (Mg/ha).")
@@ -151,6 +157,8 @@ def convert_tif(
     overwrite: bool = False,
     quality_filtered_provenance: str | None = None,
     pad_edges: bool = False,
+    *,
+    unnamed_band_order_provenance: str | None = None,
 ) -> dict:
     tif_path = Path(tif_path).expanduser().resolve()
     country, province, period = parse_source_ids(tif_path)
@@ -159,9 +167,19 @@ def convert_tif(
         raise ValueError("patch_size must be positive.")
 
     with rasterio.open(tif_path) as src:
+        band_names = src.descriptions
+        if unnamed_band_order_provenance is not None:
+            unnamed_band_order_provenance = unnamed_band_order_provenance.strip()
+            if not unnamed_band_order_provenance:
+                raise ValueError("A nonempty source citation is required for the unnamed band order.")
+            if len(band_names) != len(UNNAMED_EXPORT_BANDS) or any(name and name.strip() for name in band_names):
+                raise ValueError("The unnamed band order applies only to an entirely unnamed 15-band TIFF.")
+            band_names = UNNAMED_EXPORT_BANDS
         target_index, flag_indices, label_metadata = label_band_contract(
-            src, quality_filtered_provenance
+            band_names, quality_filtered_provenance
         )
+        if unnamed_band_order_provenance is not None:
+            label_metadata["band_order_provenance"] = unnamed_band_order_provenance
         if src.crs is None or min(src.width, src.height) < patch_size:
             raise ValueError("The TIFF needs a CRS and must be at least one patch in size.")
         prepare_output(directory, overwrite)
@@ -176,9 +194,9 @@ def convert_tif(
                 "unit": src.crs.linear_units if src.crs.is_projected else "degree",
             },
             "bands": {
-                "input": list(src.descriptions[:INPUT_BANDS]),
-                "gedi": src.descriptions[target_index],
-                "quality": {name: src.descriptions[index] for name, index in flag_indices.items()},
+                "input": list(band_names[:INPUT_BANDS]),
+                "gedi": band_names[target_index],
+                "quality": {name: band_names[index] for name, index in flag_indices.items()},
             },
             "nodata": {
                 "source_input": nodata[:INPUT_BANDS], "source_gedi": nodata[target_index],
@@ -197,7 +215,8 @@ def convert_tif(
             for col in range(0, col_stop, patch_size):
                 patch_id = f"r{row:06d}_c{col:06d}"
                 window = Window(col, row, patch_size, patch_size)
-                data = src.read(window=window, masked=True, out_dtype="float32", boundless=pad_edges)
+                partial = row + patch_size > src.height or col + patch_size > src.width
+                data = src.read(window=window, masked=True, out_dtype="float32", boundless=partial)
                 invalid = np.ma.getmaskarray(data) | ~np.isfinite(data.data)
                 # Do not depend on nodata metadata to mask the padded margin.
                 invalid[:, max(0, src.height - row):, :] = True
@@ -238,7 +257,7 @@ def convert_tif(
                                     "columns": 0 if pad_edges else src.width % patch_size},
             "crs": common["crs"]["value"],
             "resolution": {"x": src.res[0], "y": src.res[1]},
-            "source_nodata_by_band": nodata, "band_names": list(src.descriptions),
+            "source_nodata_by_band": nodata, "band_names": list(band_names),
             "input_nodata_fill": 0.0, "gedi_nodata_fill": "NaN",
             "gedi_fallback_nodata": GEDI_NODATA,
         }
@@ -260,6 +279,10 @@ def main() -> None:
         "--quality-filtered-provenance",
         help="Optional provenance confirming GEDI L4A quality filtering before temporal aggregation.",
     )
+    parser.add_argument(
+        "--unnamed-band-order-provenance",
+        help="Source citation confirming the fixed S2, VV, VH, AGBD export order for an entirely unnamed 15-band TIFF.",
+    )
     args = parser.parse_args()
     tif_paths = args.tif_paths or sorted(args.raw_root.rglob("*_S1_S2_GEDI.tif"))
     if not tif_paths:
@@ -269,6 +292,7 @@ def main() -> None:
             tif_path, args.output_root, args.patch_size, args.overwrite,
             args.quality_filtered_provenance,
             args.pad_edges,
+            unnamed_band_order_provenance=args.unnamed_band_order_provenance,
         )
 
 

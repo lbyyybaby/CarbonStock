@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,7 @@ import rasterio
 import torch
 from rasterio.warp import transform_bounds
 from torch.utils.data import DataLoader, Dataset
-from .split_manifest import split_patch_pairs
+from .split_manifest import load_patch_assignments, split_patch_pairs
 
 
 SENSOR_MODES = ("s1", "s2", "s1_s2")
@@ -291,6 +292,7 @@ class GediSentinelDataModule(L.LightningDataModule):
         expected_input_bands: Sequence[str] | None = None,
         sensor_mode: str = "s1_s2",
         split_manifest_dir: str | Path | None = None,
+        allow_empty_test: bool = False,
     ) -> None:
         super().__init__()
         self.data_root, self.regions = data_root, regions
@@ -301,6 +303,7 @@ class GediSentinelDataModule(L.LightningDataModule):
         if split_manifest_dir is None:
             raise ValueError("split_manifest_dir is required; paper runs never create a split at training time.")
         self.split_manifest_dir = split_manifest_dir
+        self.allow_empty_test = allow_empty_test
         self.sensor_mode, self.input_band_indices, selected_names = sensor_band_selection(
             sensor_mode, self.expected_input_bands, expected_channels
         )
@@ -310,12 +313,17 @@ class GediSentinelDataModule(L.LightningDataModule):
 
     def setup(self, stage: str | None = None) -> None:
         if self._is_ready:
+            if stage == "test" and not len(self.test_dataset):
+                raise ValueError("No independent test is attached; configure the separate Indonesia evaluation.")
             return
         all_pairs = discover_patch_pairs(self.data_root, self.regions, self.expected_channels, self.split_crs,
                                          self.max_agbd, self.expected_input_bands)
-        geographic, audit = split_patch_pairs(all_pairs, self.split_manifest_dir)
+        required_splits = ("train", "val") if self.allow_empty_test else ("train", "val", "test")
+        geographic, audit = split_patch_pairs(all_pairs, self.split_manifest_dir, required_splits=required_splits)
         labeled = {name: [p for p in geographic[name] if p.valid_pixels > 0] for name in ("train", "val", "test")}
         for name, pairs in labeled.items():
+            if name == "test" and self.allow_empty_test and stage != "test":
+                continue
             if not pairs:
                 raise ValueError(
                     f"{name} has no valid AGBD labels in locked manifest {self.split_manifest_dir}. "
@@ -337,6 +345,9 @@ class GediSentinelDataModule(L.LightningDataModule):
             all_pairs, mean, std, self.max_agbd, self.input_band_indices,
         )
         self.normalization_mean, self.normalization_std = mean, std
+        self._training_pairs = geographic["train"]
+        self._fit_geographic_pairs = geographic["train"] + geographic["val"]
+        self._train_label_pixels = train_labels
         self.split_summary = {
             **audit,
             "split_scope": "manifest",
@@ -375,7 +386,196 @@ class GediSentinelDataModule(L.LightningDataModule):
         return self._loader(self.val_dataset)
 
     def test_dataloader(self) -> DataLoader:
+        if not len(self.test_dataset):
+            raise ValueError("No independent test is attached; configure the separate Indonesia evaluation.")
         return self._loader(self.test_dataset)
 
     def predict_dataloader(self) -> DataLoader:
         return self._loader(self.predict_dataset)
+
+    def export_training_statistics(self, path: str | Path) -> dict:
+        """Persist exact training statistics and identities for deferred evaluation."""
+        if not self._is_ready:
+            raise RuntimeError("Call setup('fit') before exporting training statistics.")
+        assignments, audit = load_patch_assignments(
+            self.split_manifest_dir, required_splits=("train", "val")
+        )
+        train_regions = set()
+        for pair in self._training_pairs:
+            metadata = json.loads(pair.metadata_path.read_text(encoding="utf-8"))
+            country = metadata.get("country_id")
+            aoi = metadata.get("aoi_id") or metadata.get("province_id")
+            train_regions.add(f"{country}/{aoi}")
+        payload = {
+            "schema_version": 1, "statistics_scope": "manifest train only",
+            "target": "agbd", "target_units": "Mg/ha",
+            "normalization": "per_band_zscore_from_valid_training_inputs",
+            "normalization_mean": self.normalization_mean.tolist(),
+            "normalization_std": self.normalization_std.tolist(),
+            "expected_channels": self.expected_channels,
+            "stored_input_bands": list(self.expected_input_bands) if self.expected_input_bands else None,
+            "selected_input_bands": list(self.selected_input_bands) if self.selected_input_bands else None,
+            "selected_band_indices": list(self.input_band_indices),
+            "sensor_mode": self.sensor_mode,
+            "max_agbd": self.max_agbd, "target_scale_quantile": self.target_scale_quantile,
+            "target_scale": self.target_scale, "train_target_mean": self.train_target_mean,
+            "train_label_pixels": self._train_label_pixels,
+            "train_mean_valid_pixels": self._train_label_pixels / len(self.train_dataset),
+            "training_region_ids": sorted(train_regions),
+            "training_patch_ids": sorted(pair.patch_id for pair in self._training_pairs),
+            "training_shot_numbers": sorted({str(shot) for row in assignments.values()
+                                              if row["split"] == "train" for shot in row.get("shot_numbers", [])}),
+            "validation_shot_numbers": sorted({str(shot) for row in assignments.values()
+                                                if row["split"] == "val" for shot in row.get("shot_numbers", [])}),
+            "vietnam_fit_footprints_wgs84": [
+                list(transform_bounds(self.split_crs, "EPSG:4326", *pair.bounds, densify_pts=21))
+                for pair in self._fit_geographic_pairs
+            ],
+            "source_assignment_sha256": audit["assignment_sha256"],
+        }
+        payload["payload_sha256"] = _statistics_digest(payload)
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        return payload
+
+
+def _statistics_digest(payload: dict) -> str:
+    values = {key: value for key, value in payload.items() if key != "payload_sha256"}
+    serialized = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def load_training_statistics(path: str | Path) -> dict:
+    """Read an integrity-checked frozen training-statistics artifact."""
+    statistics = json.loads(Path(path).read_text(encoding="utf-8"))
+    if statistics.get("payload_sha256") != _statistics_digest(statistics):
+        raise ValueError("Training statistics checksum mismatch.")
+    if statistics.get("schema_version") != 1 or statistics.get("statistics_scope") != "manifest train only":
+        raise ValueError("Unsupported training statistics artifact.")
+    mean, std = np.asarray(statistics["normalization_mean"]), np.asarray(statistics["normalization_std"])
+    indices = statistics["selected_band_indices"]
+    if (mean.ndim != 1 or mean.shape != std.shape or len(mean) != len(indices)
+            or not np.isfinite(mean).all() or not np.isfinite(std).all() or (std <= 0).any()
+            or not np.isfinite(statistics["target_scale"]) or statistics["target_scale"] <= 0):
+        raise ValueError("Invalid saved normalization or target scale.")
+    _validated_band_indices(statistics["expected_channels"], indices)
+    bands = statistics.get("stored_input_bands")
+    if bands is not None and (
+        len(bands) != statistics["expected_channels"] or len(set(bands)) != len(bands)
+        or statistics.get("selected_input_bands") != [bands[index] for index in indices]
+    ):
+        raise ValueError("Saved band names/indices are inconsistent.")
+    if not np.isfinite(statistics["train_target_mean"]):
+        raise ValueError("Saved training target mean must be finite.")
+    for name in ("training_shot_numbers", "validation_shot_numbers"):
+        if any(not isinstance(value, str) or not value.isdecimal() or int(value) <= 0
+               for value in statistics.get(name, [])):
+            raise ValueError("Saved shot IDs must be exact positive decimal strings.")
+    return statistics
+
+
+class IndependentGediDataModule(L.LightningDataModule):
+    """Deferred Indonesia test using frozen Vietnam training statistics only.
+
+    The supplied manifest must assign every input patch to test or excluded.
+    This class has no fit path and never estimates statistics from test imagery.
+    """
+
+    def __init__(
+        self, data_root: str | Path, statistics_path: str | Path,
+        split_manifest_dir: str | Path, *, regions: str | Sequence[str] | None = None,
+        expected_input_bands: Sequence[str] | None = None,
+        expected_country_id: str = "Indonesia", split_crs: str = "EPSG:32752",
+        batch_size: int = 1, num_workers: int = 0,
+    ) -> None:
+        super().__init__()
+        self.data_root, self.statistics_path, self.split_manifest_dir = data_root, statistics_path, split_manifest_dir
+        self.regions, self.expected_input_bands = regions, expected_input_bands
+        self.expected_country_id, self.split_crs = expected_country_id, split_crs
+        self.batch_size, self.num_workers = batch_size, num_workers
+        self._is_ready = False
+
+    def setup(self, stage: str | None = None) -> None:
+        if stage not in (None, "test", "predict"):
+            raise ValueError("Independent Indonesia data supports test/predict only; fit is forbidden.")
+        if self._is_ready:
+            return
+        statistics = load_training_statistics(self.statistics_path)
+        if not statistics["training_region_ids"] or any(
+            not region.startswith("VietNam/") for region in statistics["training_region_ids"]
+        ):
+            raise ValueError("Independent test requires statistics exclusively from Vietnam training regions.")
+        bands = statistics["stored_input_bands"]
+        if bands is None:
+            raise ValueError("Independent test requires named stored bands in the saved training statistics.")
+        if self.expected_input_bands is not None and list(self.expected_input_bands) != bands:
+            raise ValueError("Independent test band order differs from saved Vietnam training bands.")
+        pairs = discover_patch_pairs(
+            self.data_root, self.regions, statistics["expected_channels"], self.split_crs,
+            statistics["max_agbd"], bands,
+        )
+        geographic, audit = split_patch_pairs(pairs, self.split_manifest_dir, required_splits=("test",))
+        if geographic["train"] or geographic["val"]:
+            raise ValueError("Independent test manifest may contain only test and excluded patches.")
+        assignments, _ = load_patch_assignments(self.split_manifest_dir, required_splits=("test",))
+        train_shots = set(statistics["training_shot_numbers"]) | set(statistics.get("validation_shot_numbers", []))
+        test_shots = set()
+        for pair in pairs:
+            metadata = json.loads(pair.metadata_path.read_text(encoding="utf-8"))
+            if metadata.get("country_id") != self.expected_country_id or self.expected_country_id == "VietNam":
+                raise ValueError(f"Independent test has unexpected country for {pair.patch_id}.")
+            row = assignments[pair.patch_id]
+            region_id = f"{metadata.get('country_id')}/{metadata.get('aoi_id') or metadata.get('province_id')}"
+            if row.get("region") != region_id:
+                raise ValueError(f"Independent test metadata region differs from locked manifest: {pair.patch_id}.")
+            if "shot_numbers" not in row:
+                raise ValueError(f"Independent test manifest requires exact shot IDs: {pair.patch_id}.")
+            if row["split"] == "test":
+                test_shots.update(str(value) for value in row["shot_numbers"])
+            shot_path = pair.sentinel_path.parent.parent / "shot_number" / pair.name
+            shots = np.load(shot_path, mmap_mode="r", allow_pickle=False)
+            image = np.load(pair.sentinel_path, mmap_mode="r", allow_pickle=False)
+            target = np.load(pair.gedi_path, mmap_mode="r", allow_pickle=False)
+            valid = valid_gedi_mask(target, statistics["max_agbd"]) & _input_mask(image, pair.input_valid_mask_path)
+            if shots.shape != target.shape or shots.dtype.kind not in "iu" or shots.dtype.itemsize != 8:
+                raise ValueError(f"Independent test requires aligned exact int64/uint64 shot array: {shot_path}.")
+            raw_ids = {str(int(value)) for value in np.unique(shots[valid]) if value > 0}
+            if len(shots[valid]) and np.any(shots[valid] <= 0):
+                raise ValueError(f"Independent test has missing valid GEDI shot IDs: {pair.patch_id}.")
+            if raw_ids != {str(value) for value in row["shot_numbers"]}:
+                raise ValueError(f"Independent test shot array differs from locked manifest: {pair.patch_id}.")
+            bounds = transform_bounds(self.split_crs, "EPSG:4326", *pair.bounds, densify_pts=21)
+            for reference in statistics.get("vietnam_fit_footprints_wgs84", []):
+                if (min(bounds[2], reference[2]) > max(bounds[0], reference[0])
+                        and min(bounds[3], reference[3]) > max(bounds[1], reference[1])):
+                    raise ValueError(f"Independent test footprint overlaps Vietnam fit data: {pair.patch_id}.")
+        overlap = train_shots & test_shots
+        if overlap:
+            raise ValueError(f"Independent test shares Vietnam train/validation shot IDs: {sorted(overlap)[:10]}")
+        labeled = [pair for pair in geographic["test"] if pair.valid_pixels > 0]
+        if not labeled:
+            raise ValueError("Independent test has no valid GEDI labels.")
+        mean = np.asarray(statistics["normalization_mean"], dtype=np.float32)
+        std = np.asarray(statistics["normalization_std"], dtype=np.float32)
+        kwargs = {"max_agbd": statistics["max_agbd"], "input_band_indices": statistics["selected_band_indices"]}
+        self.test_dataset = GediSentinelDataset(labeled, mean, std, **kwargs)
+        self.predict_dataset = GediSentinelDataset(geographic["test"], mean, std, **kwargs)
+        self.normalization_mean, self.normalization_std = mean, std
+        self.target_scale, self.train_target_mean = statistics["target_scale"], statistics["train_target_mean"]
+        self.training_statistics = statistics
+        self.split_summary = {
+            **audit, "statistics_source": "saved Vietnam train only; no test statistics computed",
+            "training_statistics_sha256": statistics["payload_sha256"],
+            "train_test_shot_overlap": 0, "test_shots": len(test_shots),
+            "test_labeled_patches": len(labeled),
+        }
+        self._is_ready = True
+
+    def test_dataloader(self) -> DataLoader:
+        return DataLoader(self.test_dataset, batch_size=self.batch_size, num_workers=self.num_workers,
+                          pin_memory=torch.cuda.is_available())
+
+    def predict_dataloader(self) -> DataLoader:
+        return DataLoader(self.predict_dataset, batch_size=self.batch_size, num_workers=self.num_workers,
+                          pin_memory=torch.cuda.is_available())

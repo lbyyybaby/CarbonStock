@@ -1,0 +1,27 @@
+# Shared VN-only fit protocol. Independent Indonesia evaluation is a later command.
+defaults:
+  - default
+  - _self_
+
+run_test: false
+dataset:
+  data_root: ../../data/CarbonStock/experiments/q2-2026-11-25/processed/VietNam
+  split_manifest_dir: ../../data/CarbonStock/manifests/vn_softcon_v1
+  allow_empty_test: true
+  sensor_mode: s1_s2
+  batch_size: 4
+
+model:
+  pretrained: true
+  use_huggingface: false
+  hf_model_path: null
+  input_bands: ${dataset.expected_input_bands}
+  encoder_mode: frozen
+  encoder_trainable_stages: 1
+  encoder_lr_factor: 0.1
+  decoder_channels: 64
+  lr: 3.0e-4
+
+trainer:
+  gradient_clip_val: 1.0
+

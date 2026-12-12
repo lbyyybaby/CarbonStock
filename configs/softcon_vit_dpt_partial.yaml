@@ -1,0 +1,7 @@
+defaults:
+  - softcon_vit_dpt
+  - _self_
+model:
+  encoder_mode: partial
+  encoder_trainable_stages: 2
+

@@ -1,0 +1,6 @@
+defaults:
+  - softcon_fusion
+  - _self_
+model:
+  architecture: softcon_vit_dpt
+

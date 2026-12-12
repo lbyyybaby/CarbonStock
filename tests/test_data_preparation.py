@@ -19,7 +19,7 @@ BANDS += ["S1_VV", "S1_VH", "GEDI_AGBD"]
 
 
 class DataPreparationTest(unittest.TestCase):
-    def make_tif(self, path: Path, value: float = 42.0) -> np.ndarray:
+    def make_tif(self, path: Path, value: float = 42.0, *, named_bands: bool = True) -> np.ndarray:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = np.arange(15 * 8 * 8, dtype=np.float32).reshape(15, 8, 8)
         data[14] = value
@@ -31,7 +31,8 @@ class DataPreparationTest(unittest.TestCase):
                            dtype="float32", crs="EPSG:32648",
                            transform=from_origin(465100, 982250, 10, 10), nodata=-9999) as dst:
             dst.write(data)
-            dst.descriptions = tuple(BANDS)
+            if named_bands:
+                dst.descriptions = tuple(BANDS)
         return data
 
     def test_conversion_keeps_pixel_alignment_without_forest(self):
@@ -63,6 +64,37 @@ class DataPreparationTest(unittest.TestCase):
             # A repeat conversion must fail before deleting generated patches.
             with self.assertRaises(FileExistsError):
                 converter.convert_tif(source, root / "processed", patch_size=4)
+
+    def test_unnamed_export_requires_explicit_band_order_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "Indonesia_Bintuni_2021_2022_S1_S2_GEDI.tif"
+            self.make_tif(source, named_bands=False)
+            output = root / "processed"
+            with self.assertRaisesRegex(ValueError, "exactly one AGBD"):
+                converter.convert_tif(source, output, patch_size=4)
+            with self.assertRaisesRegex(ValueError, "nonempty source citation"):
+                converter.convert_tif(source, output, patch_size=4, unnamed_band_order_provenance=" ")
+            self.assertFalse(output.exists())
+
+            provenance = "Export notebook EXPECTED_BANDS and target-band comparison to source CSV"
+            manifest = converter.convert_tif(source, output, patch_size=4, unnamed_band_order_provenance=provenance)
+            self.assertEqual(manifest["band_names"], BANDS)
+            self.assertEqual(manifest["band_order_provenance"], provenance)
+            self.assertEqual(manifest["quality_filter"]["method"], "not_verified")
+            directory = output / "Indonesia" / "Bintuni" / "2021_2022"
+            metadata = json.loads((directory / "metadata" / "r000000_c000000.json").read_text())
+            self.assertEqual(metadata["bands"]["input"], BANDS[:14])
+            self.assertEqual(metadata["bands"]["gedi"], BANDS[14])
+            self.assertEqual(metadata["band_order_provenance"], provenance)
+            self.assertEqual(metadata["source_tif"], str(source.resolve()))
+            with rasterio.open(source) as src:
+                self.assertEqual(src.descriptions, (None,) * 15)
+
+            with rasterio.open(source, "r+") as src:
+                src.set_band_description(1, "noncanonical")
+            with self.assertRaisesRegex(ValueError, "entirely unnamed 15-band TIFF"):
+                converter.convert_tif(source, output, patch_size=4, unnamed_band_order_provenance=provenance)
 
     def test_recursive_discovery_separates_provinces_and_periods(self):
         with tempfile.TemporaryDirectory() as tmp:

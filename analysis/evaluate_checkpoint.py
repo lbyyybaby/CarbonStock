@@ -46,6 +46,9 @@ def load_model(path, summary, hf_override):
             raise ValueError(f"Checkpoint and data_summary.json disagree about {key}.")
     defaults = dict.fromkeys(("architecture", "encoder", "in_channels", "image_size", "use_huggingface"))
     defaults.update(output_activation="relu", input_adaptation="random", loss_function="mse", unet_base_channels=16)
+    if parameters.get("architecture", "").startswith("softcon_"):
+        defaults.update(input_bands=None, encoder_mode="frozen", encoder_trainable_stages=1,
+                        decoder_channels=64)
     # Inference options without tensors must also match when restoring weights.
     for key, default in defaults.items():
         if parameters.get(key, default) != summary["config"]["model"].get(key, default):
